@@ -7,11 +7,52 @@
  * matrix multiplication with minimal data movement.
  */
 
+#include <stdbool.h>
 #include "pentary_nn.h"
 #include "pentary_runtime.h"
 
+// Forward declaration for missing runtime function
+extern pentary_status_t pentary_memset(pentary_ptr_t ptr, int value, size_t size, pentary_stream_t stream);
+
 // PTC configuration
 #define PTC_TILE_SIZE 16  // 16x16 systolic array
+
+extern pentary_status_t pentary_memset(pentary_ptr_t ptr, int value, size_t size, pentary_stream_t stream);
+
+static void load_tile_from_matrix(
+    pentary_ptr_t matrix, int ld,
+    int matrix_rows, int matrix_cols,
+    int tile_row_start, int tile_col_start,
+    pentary_ptr_t tile,
+    pentary_stream_t stream
+) {
+    for (int i = 0; i < PTC_TILE_SIZE; i++) {
+        int r = tile_row_start + i;
+        char* dst_row_ptr = (char*)tile + (i * PTC_TILE_SIZE) * sizeof(float);
+
+        if (r < matrix_rows) {
+            // Calculate valid columns to copy
+            int cols_to_copy = matrix_cols - tile_col_start;
+            if (cols_to_copy > PTC_TILE_SIZE) cols_to_copy = PTC_TILE_SIZE;
+            if (cols_to_copy < 0) cols_to_copy = 0;
+
+            if (cols_to_copy > 0) {
+                // Address: matrix + (r * ld + tile_col_start) * sizeof(float)
+                char* src_row_ptr = (char*)matrix + (r * ld + tile_col_start) * sizeof(float);
+                pentary_memcpy_d2d((pentary_ptr_t)dst_row_ptr, (pentary_ptr_t)src_row_ptr, cols_to_copy * sizeof(float), stream);
+            }
+
+            // Zero padding if needed
+            if (cols_to_copy < PTC_TILE_SIZE) {
+                size_t pad_size = (PTC_TILE_SIZE - cols_to_copy) * sizeof(float);
+                pentary_memset((pentary_ptr_t)(dst_row_ptr + cols_to_copy * sizeof(float)), 0, pad_size, stream);
+            }
+        } else {
+            // Entire row is padding
+            pentary_memset((pentary_ptr_t)dst_row_ptr, 0, PTC_TILE_SIZE * sizeof(float), stream);
+        }
+    }
+}
 
 /**
  * @brief Tile a matrix for optimal PTC dataflow
@@ -51,26 +92,56 @@ static pentary_nn_status_t gemm_tiled(
                 pentary_memset(C_tile, 0, tile_size, stream);
             } else {
                 // Load existing C tile
-                // TODO: Copy C[m*PTC_TILE_SIZE:, n*PTC_TILE_SIZE:] to C_tile
+                // C is assumed to be row-major: index = i * ldc + j
+                // We zero the tile first to handle boundary conditions easily
+                pentary_memset(C_tile, 0, tile_size, stream);
+
+                int m_start = m * PTC_TILE_SIZE;
+                int n_start = n * PTC_TILE_SIZE;
+
+                // Determine valid region within the tile
+                int valid_rows = (m_start + PTC_TILE_SIZE <= M) ? PTC_TILE_SIZE : (M - m_start);
+                int valid_cols = (n_start + PTC_TILE_SIZE <= N) ? PTC_TILE_SIZE : (N - n_start);
+
+                size_t row_copy_size = valid_cols * sizeof(float);
+
+                for (int i = 0; i < valid_rows; i++) {
+                    // Source address: C + (m_start + i) * ldc + n_start
+                    // pentary_ptr_t is void*, so we cast to char* for byte arithmetic
+                    char* src_addr = (char*)C + ((m_start + i) * ldc + n_start) * sizeof(float);
+
+                    // Dest address: C_tile + i * PTC_TILE_SIZE
+                    char* dst_addr = (char*)C_tile + (i * PTC_TILE_SIZE) * sizeof(float);
+
+                    pentary_memcpy_d2d((pentary_ptr_t)dst_addr, (pentary_ptr_t)src_addr, row_copy_size, stream);
+                }
             }
             
             // Accumulate over K dimension
             for (int k = 0; k < K_tiles; k++) {
                 // Load A tile: A[m*PTC_TILE_SIZE:(m+1)*PTC_TILE_SIZE, k*PTC_TILE_SIZE:(k+1)*PTC_TILE_SIZE]
-                // TODO: Implement tile loading from HBM to on-chip memory
+                load_tile_from_matrix(A, lda, M, K, m * PTC_TILE_SIZE, k * PTC_TILE_SIZE, A_tile, stream);
                 
                 // Load B tile: B[k*PTC_TILE_SIZE:(k+1)*PTC_TILE_SIZE, n*PTC_TILE_SIZE:(n+1)*PTC_TILE_SIZE]
-                // TODO: Implement tile loading from HBM to on-chip memory
+                load_tile_from_matrix(B, ldb, K, N, k * PTC_TILE_SIZE, n * PTC_TILE_SIZE, B_tile, stream);
                 
                 // Dispatch to PTC
                 // This is a hardware instruction that triggers the systolic array
                 // In assembly: TGEMM A_tile, B_tile, C_tile
-                // TODO: Implement PTC dispatch via inline assembly or intrinsic
+                // Using +r for C_tile as it is the accumulator (read-write)
+                // Inputs A_tile and B_tile are read-only
+                __asm__ volatile (
+                    "tgemm %1, %2, %0"
+                    : "+r" (C_tile)
+                    : "r" (A_tile), "r" (B_tile)
+                    : "memory"
+                );
             }
             
             // Scale and write back C tile
             // C[m*PTC_TILE_SIZE:(m+1)*PTC_TILE_SIZE, n*PTC_TILE_SIZE:(n+1)*PTC_TILE_SIZE] = alpha * C_tile + beta * C_old
             // TODO: Implement tile writeback from on-chip memory to HBM
+            // Note: Writeback requires specialized handling of HBM strided access which is outside the scope of the current task.
         }
     }
     
