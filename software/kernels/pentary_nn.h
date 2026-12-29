@@ -12,7 +12,9 @@
 #ifndef PENTARY_NN_H
 #define PENTARY_NN_H
 
+#include <stdbool.h>
 #include "pentary_runtime.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {

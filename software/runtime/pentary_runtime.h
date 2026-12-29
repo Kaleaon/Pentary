@@ -142,6 +142,10 @@ pentary_status_t pentary_memcpy_d2d(pentary_ptr_t dst, pentary_ptr_t src,
  */
 pentary_status_t pentary_memset(pentary_ptr_t ptr, int value, size_t size,
                                 pentary_stream_t stream);
+ * @param value Value to set
+ * @param stream Stream for asynchronous operation (NULL for synchronous)
+pentary_status_t pentary_memset(pentary_ptr_t ptr, int value,
+                                 size_t size, pentary_stream_t stream);
 
 // ============================================================================
 // Stream Management
